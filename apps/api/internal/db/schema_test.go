@@ -170,8 +170,8 @@ func TestMaterialRules(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, err := pool.Exec(ctx,
-			`INSERT INTO material_assignments(material_id,class_group_id,session_id) VALUES ($1,$2,$3)`,
-			materialID, f.group, sessionID)
+			`INSERT INTO material_assignments(academy_id,material_id,class_group_id,session_id) VALUES ($1,$2,$3,$4)`,
+			f.academy, materialID, f.group, sessionID)
 		wantCode(t, err, checkViolation)
 	})
 }
@@ -190,8 +190,8 @@ func TestConsentUniqueActive(t *testing.T) {
 
 	insert := func(accepted bool) error {
 		_, err := pool.Exec(ctx,
-			`INSERT INTO consents(consent_type_id,student_id,given_by,accepted) VALUES ($1,$2,$3,$4)`,
-			typeID, f.student, f.teacher1, accepted)
+			`INSERT INTO consents(academy_id,consent_type_id,student_id,given_by,accepted) VALUES ($1,$2,$3,$4,$5)`,
+			f.academy, typeID, f.student, f.teacher1, accepted)
 		return err
 	}
 
@@ -266,11 +266,11 @@ func TestAttendanceAgreedInAdvanceOnlyWhenExcused(t *testing.T) {
 
 	mark := func(status string, agreed bool) error {
 		_, err := pool.Exec(ctx,
-			`INSERT INTO attendance(session_id,student_id,status,agreed_in_advance)
-			 VALUES ($1,$2,$3,$4)
+			`INSERT INTO attendance(academy_id,session_id,student_id,status,agreed_in_advance)
+			 VALUES ($1,$2,$3,$4,$5)
 			 ON CONFLICT (session_id,student_id)
 			 DO UPDATE SET status = EXCLUDED.status, agreed_in_advance = EXCLUDED.agreed_in_advance`,
-			sessionID, f.student, status, agreed)
+			f.academy, sessionID, f.student, status, agreed)
 		return err
 	}
 
@@ -325,7 +325,7 @@ func TestConsecutiveAbsencesQuery(t *testing.T) {
 	a, b, c := f.student, newStudent("B"), newStudent("C")
 	for _, id := range []string{a, b, c} {
 		if _, err := pool.Exec(ctx,
-			`INSERT INTO enrollments(class_group_id,student_id) VALUES ($1,$2)`, f.group, id); err != nil {
+			`INSERT INTO enrollments(academy_id,class_group_id,student_id) VALUES ($1,$2,$3)`, f.academy, f.group, id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -356,8 +356,8 @@ func TestConsecutiveAbsencesQuery(t *testing.T) {
 	mark := func(day int, student, status string) {
 		t.Helper()
 		if _, err := pool.Exec(ctx,
-			`INSERT INTO attendance(session_id,student_id,status) VALUES ($1,$2,$3)`,
-			session[day], student, status); err != nil {
+			`INSERT INTO attendance(academy_id,session_id,student_id,status) VALUES ($1,$2,$3,$4)`,
+			f.academy, session[day], student, status); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -419,4 +419,125 @@ func TestMigrationsApplyCleanly(t *testing.T) {
 	if n != 29 {
 		t.Fatalf("se esperaban 29 tablas del esquema, hay %d", n)
 	}
+}
+
+func TestAcademyIsolationForeignKeys(t *testing.T) {
+	pool := testdb.New(t)
+	f := setup(t, pool)
+	ctx := context.Background()
+
+	must := func(sql string, args ...any) string {
+		t.Helper()
+		var id string
+		if err := pool.QueryRow(ctx, sql, args...).Scan(&id); err != nil {
+			t.Fatalf("preparar datos: %v\n%s", err, sql)
+		}
+		return id
+	}
+
+	// Segunda academia con sus propios registros.
+	academy2 := must(
+		`INSERT INTO academies(name) VALUES ('Otra academia') RETURNING id`,
+	)
+
+	teacher2 := must(
+		`INSERT INTO users(academy_id,email,full_name)
+		 VALUES ($1,'externo@x.cl','Profesor externo') RETURNING id`,
+		academy2,
+	)
+
+	room2 := must(
+		`INSERT INTO rooms(academy_id,name)
+		 VALUES ($1,'Sala externa') RETURNING id`,
+		academy2,
+	)
+
+	group2 := must(
+		`INSERT INTO class_groups(
+			academy_id,name,teacher_id,weekday,start_time,
+			duration_minutes,starts_on
+		)
+		VALUES ($1,'Grupo externo',$2,2,'10:00',45,'2026-01-01')
+		RETURNING id`,
+		academy2, teacher2,
+	)
+
+	session2 := must(
+		`INSERT INTO sessions(
+			academy_id,class_group_id,teacher_id,starts_at,ends_at
+		)
+		VALUES (
+			$1,$2,$3,
+			'2026-06-01 10:00-03',
+			'2026-06-01 10:45-03'
+		)
+		RETURNING id`,
+		academy2, group2, teacher2,
+	)
+
+	material2 := must(
+		`INSERT INTO materials(
+			academy_id,uploaded_by,kind,title,url
+		)
+		VALUES ($1,$2,'link','Material externo','https://example.com')
+		RETURNING id`,
+		academy2, teacher2,
+	)
+
+	t.Run("grupo rechaza profesor de otra academia", func(t *testing.T) {
+		_, err := pool.Exec(ctx,
+			`INSERT INTO class_groups(
+				academy_id,name,teacher_id,weekday,start_time,
+				duration_minutes,starts_on
+			)
+			VALUES ($1,'Grupo inválido',$2,3,'11:00',45,'2026-01-01')`,
+			f.academy, teacher2,
+		)
+		wantCode(t, err, "23503")
+	})
+
+	t.Run("sesión rechaza sala de otra academia", func(t *testing.T) {
+		_, err := pool.Exec(ctx,
+			`INSERT INTO sessions(
+				academy_id,class_group_id,teacher_id,room_id,
+				starts_at,ends_at
+			)
+			VALUES (
+				$1,$2,$3,$4,
+				'2026-06-02 10:00-03',
+				'2026-06-02 10:45-03'
+			)`,
+			f.academy, f.group, f.teacher1, room2,
+		)
+		wantCode(t, err, "23503")
+	})
+
+	t.Run("matrícula rechaza grupo de otra academia", func(t *testing.T) {
+		_, err := pool.Exec(ctx,
+			`INSERT INTO enrollments(academy_id,class_group_id,student_id)
+			 VALUES ($1,$2,$3)`,
+			f.academy, group2, f.student,
+		)
+		wantCode(t, err, "23503")
+	})
+
+	t.Run("asistencia rechaza sesión de otra academia", func(t *testing.T) {
+		_, err := pool.Exec(ctx,
+			`INSERT INTO attendance(academy_id,session_id,student_id,status)
+			 VALUES ($1,$2,$3,'present')`,
+			f.academy, session2, f.student,
+		)
+		wantCode(t, err, "23503")
+	})
+
+	t.Run("asignación rechaza material de otra academia", func(t *testing.T) {
+		_, err := pool.Exec(ctx,
+			`INSERT INTO material_assignments(
+				academy_id,material_id,class_group_id
+			)
+			VALUES ($1,$2,$3)`,
+			f.academy, material2, f.group,
+		)
+		wantCode(t, err, "23503")
+	})
 }
